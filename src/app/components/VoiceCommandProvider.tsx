@@ -129,71 +129,11 @@ export function VoiceCommandProvider({ children, onNavigate }: VoiceCommandProvi
       return;
     }
 
-    try {
-      if (Capacitor.isNativePlatform()) {
-        const status = await SpeechRecognition.checkPermissions();
-        if ((status as any).speechRecognition !== 'granted') {
-          await SpeechRecognition.requestPermissions();
-        }
-
-        setIsListening(true);
-        isListeningRef.current = true;
-
-        // Loop for continuous listening on Android
-        while (isListeningRef.current) {
-          try {
-            const { matches } = await SpeechRecognition.start({
-              language: "en-US",
-              maxResults: 1,
-              prompt: "Listening...",
-              partialResults: true,
-              popup: false,
-            });
-
-            if (matches && matches.length > 0) {
-              const command = matches[0].toLowerCase().trim();
-              handleCommand(command);
-            }
-          } catch (e) {
-            // If cancelled or error, break unless we want to retry?
-            // Usually we break on error to avoid infinite loops.
-            console.error("Speech recognition stopped", e);
-            // If it's just a timeout/no-match, we might want to continue?
-            // For now, let's stop to be safe.
-            break;
-          }
-        }
-        setIsListening(false);
-        isListeningRef.current = false;
-
-      } else {
-        // Web fallback
-        const SpeechRecognitionWeb = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-        const recognition = new SpeechRecognitionWeb();
-        recognition.lang = 'en-US';
-        recognition.continuous = true;
-        recognition.interimResults = false;
-        recognition.onresult = (event: any) => {
-          const last = event.results.length - 1;
-          const command = event.results[last][0].transcript.toLowerCase().trim();
-          handleCommand(command);
-        };
-        recognition.onend = () => {
-          if (isListeningRef.current) recognition.start();
-        };
-
-        recognition.start();
-        (window as any).recognitionInstance = recognition;
-        setIsListening(true);
-        isListeningRef.current = true;
-      }
-      toast.info('Voice commands enabled');
-    } catch (error) {
-      console.error('Error starting speech recognition:', error);
-      setIsListening(false);
-      isListeningRef.current = false;
-      toast.error('Failed to start voice commands');
-    }
+    // Toggle state - the effect will handle the rest
+    setIsListening(true);
+    isListeningRef.current = true;
+    toast.info('Voice commands enabled');
+    speak('Voice commands enabled');
   };
 
   const stopListening = async () => {
@@ -201,7 +141,11 @@ export function VoiceCommandProvider({ children, onNavigate }: VoiceCommandProvi
     isListeningRef.current = false;
 
     if (Capacitor.isNativePlatform()) {
-      await SpeechRecognition.stop();
+      try {
+        await SpeechRecognition.stop();
+      } catch (e) {
+        console.error("Error stopping recognition", e);
+      }
     } else {
       if ((window as any).recognitionInstance) {
         (window as any).recognitionInstance.stop();
@@ -209,6 +153,127 @@ export function VoiceCommandProvider({ children, onNavigate }: VoiceCommandProvi
     }
     toast.info('Voice commands disabled');
   };
+
+  // Main Effect for Native Speech Loop
+  useEffect(() => {
+    let isActive = true;
+
+    const runNativeLoop = async () => {
+      // Check permissions first but be gentle
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const status = await SpeechRecognition.checkPermissions();
+          if ((status as any).speechRecognition !== 'granted') {
+            await SpeechRecognition.requestPermissions();
+          }
+        } catch (e) {
+          console.error("Permission check failed", e);
+          // Try to continue anyway, maybe it's just a query error
+        }
+      }
+
+      let errorCount = 0;
+      const MAX_ERRORS = 10;
+
+      while (isActive && isListeningRef.current && Capacitor.isNativePlatform()) {
+        try {
+          const { matches } = await SpeechRecognition.start({
+            language: "en-US",
+            maxResults: 1,
+            prompt: "Listening...",
+            partialResults: false,
+            popup: false,
+          });
+
+          // Reset errors on success
+          errorCount = 0;
+
+          if (isActive && matches && matches.length > 0) {
+            const command = matches[0].toLowerCase().trim();
+            handleCommand(command);
+          }
+        } catch (e: any) {
+          console.error("Speech recognition error", e);
+
+          // Debugging information: Show why it failed
+          // "No match" is common and shouldn't count as a hard failure if ignored properly
+          const msg = (e?.message || "Unknown error").toString();
+          const lowerMsg = msg.toLowerCase();
+          const isIgnoredError = lowerMsg.includes("no match") ||
+            lowerMsg.includes("match found") ||
+            lowerMsg.includes("didn't understand") ||
+            lowerMsg.includes("try again");
+
+          if (!isIgnoredError) {
+            errorCount++;
+          } else {
+            // Reset or just don't increment. 
+            errorCount = 0;
+          }
+
+          // Only show toast if it's a persistent, non-ignored error
+          if (errorCount > 3) {
+            toast.error(`Voice error: ${msg}`);
+          }
+
+          if (!isActive || !isListeningRef.current) break;
+
+          if (errorCount >= MAX_ERRORS) {
+            toast.error("Voice commands stopped due to repeated critical errors");
+            setIsListening(false);
+            isListeningRef.current = false;
+            break;
+          }
+
+          // Delay before retry
+          await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+      }
+    };
+
+    if (isListening) {
+      if (Capacitor.isNativePlatform()) {
+        runNativeLoop();
+      } else {
+        // Web Fallback Logic
+        try {
+          const SpeechRecognitionWeb = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+          if (!SpeechRecognitionWeb) return;
+
+          const recognition = new SpeechRecognitionWeb();
+          recognition.lang = 'en-US';
+          recognition.continuous = true;
+          recognition.interimResults = false;
+          recognition.onresult = (event: any) => {
+            const last = event.results.length - 1;
+            const command = event.results[last][0].transcript.toLowerCase().trim();
+            handleCommand(command);
+          };
+          recognition.onend = () => {
+            if (isListeningRef.current && isActive) recognition.start();
+          };
+
+          recognition.start();
+          (window as any).recognitionInstance = recognition;
+        } catch (e) {
+          console.error("Web Speech Error", e);
+          setIsListening(false);
+        }
+      }
+    } else {
+      // Cleanup handled by cleanup function or stopListening
+    }
+
+    return () => {
+      isActive = false;
+      // If we unmount or toggle off, ensure we stop
+      if (Capacitor.isNativePlatform()) {
+        SpeechRecognition.stop().catch(() => { });
+      } else {
+        if ((window as any).recognitionInstance) (window as any).recognitionInstance.stop();
+      }
+    };
+  }, [isListening]);
 
   // Setup native listeners only once
   useEffect(() => {
